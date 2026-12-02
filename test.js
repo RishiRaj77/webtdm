@@ -110,6 +110,31 @@ await new Promise((r) => setTimeout(r, 50));
 assert.equal(p1.kills, 0, 'restart_match should reset player kills');
 assert.equal(match.scores.BLUE, 0, 'restart_match should reset team score');
 
+// Assisted shots respect cover and spawn shields, then hit without a client aim direction.
+const assistedRequest = JSON.stringify({ type: 'shoot', aimAssist: true });
+const ammoBeforeAssist = p1.ammo;
+const shotsBeforeAssist = c1.msgs.filter((m) => m.type === 'shot').length;
+Object.assign(p1, { x: -26, y: 0, z: -14, yaw: 0, lastShotAt: 0 });
+Object.assign(p2, { x: -18, y: 0, z: -14, hp: 100, invulnUntil: 0 });
+c1.ws.send(assistedRequest);
+await new Promise((r) => setTimeout(r, 60));
+assert.equal(p2.hp, 100, 'Assisted shots should respect the Warehouse wall');
+assert.equal(p1.ammo, ammoBeforeAssist, 'Cover should prevent the shot from consuming ammo');
+
+Object.assign(p1, { x: -37, z: -5 });
+Object.assign(p2, { x: -37, z: 5, invulnUntil: Date.now() + 5000 });
+c1.ws.send(assistedRequest);
+await new Promise((r) => setTimeout(r, 60));
+assert.equal(p1.ammo, ammoBeforeAssist, 'A shielded opponent should not consume ammo');
+assert.equal(c1.msgs.filter((m) => m.type === 'shot').length, shotsBeforeAssist);
+
+p2.invulnUntil = 0;
+c1.ws.send(assistedRequest);
+await new Promise((r) => setTimeout(r, 60));
+assert.equal(p2.dead, true, 'An assisted AWM shot should hit the exposed opponent');
+assert.equal(p1.ammo, ammoBeforeAssist - 1);
+assert.ok(c1.msgs.some((m) => m.type === 'shot' && m.aimAssist && m.traces.every((trace) => trace.hitPlayer)));
+
 // Test Grenade (G) and Flashbang (F) throw + physics + thin-wall bounce
 assert.equal(p1.grenades, 2, 'Player should start with 2 grenades');
 assert.equal(p1.flashes, 2, 'Player should start with 2 flashbangs');

@@ -4,6 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
+import { vendorPaths } from './build.js';
 import {
   ARENA,
   WEAPONS,
@@ -12,15 +13,15 @@ import {
   MAP_BOXES,
   SPAWN_POINTS,
   getMap,
-  rayBoxIntersect,
+  findAssistedShot,
   raycastMap,
+  tracePlayerShot,
   resolvePlayerPhysics,
   stepThrowablePhysics
 } from './public/shared.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const THREE_BUILD_DIR = path.join(__dirname, 'node_modules', 'three', 'build');
 const PORT = Number(process.env.PORT) || 3000;
 
 const MIME_TYPES = {
@@ -28,6 +29,7 @@ const MIME_TYPES = {
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.glb': 'model/gltf-binary',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon'
@@ -254,7 +256,7 @@ export function createGameServer() {
       }
     }
 
-    function handleShot(shooter, origin, dir) {
+    function handleShot(shooter, origin, dir, aimAssist = false) {
       if (shooter.dead || match.ended) return;
       const now = Date.now();
       const wep = WEAPONS[shooter.weapon] || WEAPONS.M416;
@@ -266,6 +268,18 @@ export function createGameServer() {
       }
       if (now - shooter.lastShotAt < wep.fireRateMs * 0.78) return;
 
+      const eyeY = shooter.y + (shooter.crouch ? ARENA.crouchEye : ARENA.standEye);
+      const safeOrigin = aimAssist ? { x: shooter.x, y: eyeY, z: shooter.z } : {
+        x: Math.abs(origin.x - shooter.x) < 2.2 ? origin.x : shooter.x,
+        y: Math.abs(origin.y - eyeY) < 2.2 ? origin.y : eyeY,
+        z: Math.abs(origin.z - shooter.z) < 2.2 ? origin.z : shooter.z
+      };
+      const mapBoxes = getMap(match.map).boxes;
+      const assistedShot = aimAssist
+        ? findAssistedShot(safeOrigin, wep.range, mapBoxes, players, shooter, match.mode, now)
+        : null;
+      if (aimAssist && !assistedShot) return;
+
       shooter.lastShotAt = now;
       shooter.ammo--;
       shooter.invulnUntil = 0;
@@ -274,20 +288,14 @@ export function createGameServer() {
         shooter.reloadUntil = now + wep.reloadMs;
       }
 
-      const eyeY = shooter.y + (shooter.crouch ? ARENA.crouchEye : ARENA.standEye);
-      const ox = Math.abs(origin.x - shooter.x) < 2.2 ? origin.x : shooter.x;
-      const oy = Math.abs(origin.y - eyeY) < 2.2 ? origin.y : eyeY;
-      const oz = Math.abs(origin.z - shooter.z) < 2.2 ? origin.z : shooter.z;
-      const safeOrigin = { x: ox, y: oy, z: oz };
-
-      const len = Math.hypot(dir.x, dir.y, dir.z) || 1;
-      const baseDir = { x: dir.x / len, y: dir.y / len, z: dir.z / len };
+      const shotDir = assistedShot?.dir ?? dir;
+      const len = Math.hypot(shotDir.x, shotDir.y, shotDir.z) || 1;
+      const baseDir = { x: shotDir.x / len, y: shotDir.y / len, z: shotDir.z / len };
 
       const pellets = wep.pellets || 1;
-      const spread = shooter.ads ? wep.adsSpread : wep.spread;
+      const spread = aimAssist ? 0 : shooter.ads ? wep.adsSpread : wep.spread;
       const traceEnds = [];
       const hitAgg = new Map();
-      const mapBoxes = getMap(match.map).boxes;
 
       for (let i = 0; i < pellets; i++) {
         const sx = pellets > 1 ? (Math.random() - 0.5) * spread * 2 : 0;
@@ -297,38 +305,9 @@ export function createGameServer() {
         const ry = baseDir.y + sy;
         const rz = baseDir.z + sz;
         const rLen = Math.hypot(rx, ry, rz) || 1;
-        const rayDir = { x: rx / rLen, y: ry / rLen, z: rz / rLen };
-
-        const mapHit = raycastMap(safeOrigin, rayDir, wep.range, mapBoxes);
-        let closestDist = mapHit ? mapHit.dist : wep.range;
-        let hitTarget = null;
-        let isHeadshot = false;
-
-        for (const target of players.values()) {
-          if (target.id === shooter.id || target.dead) continue;
-          if (match.mode === 'TEAM' && target.team === shooter.team) continue;
-
-          const bodyH = target.crouch ? 0.85 : 1.36;
-          const headY = target.y + bodyH;
-          const headH = 0.52;
-
-          const headBox = { x: target.x, y: headY, z: target.z, w: 0.64, h: headH, d: 0.64 };
-          const bodyBox = { x: target.x, y: target.y, z: target.z, w: 1.05, h: bodyH, d: 1.05 };
-
-          const dHead = rayBoxIntersect(safeOrigin, rayDir, headBox, closestDist);
-          if (dHead !== null && dHead < closestDist) {
-            closestDist = dHead;
-            hitTarget = target;
-            isHeadshot = true;
-          }
-
-          const dBody = rayBoxIntersect(safeOrigin, rayDir, bodyBox, closestDist);
-          if (dBody !== null && dBody < closestDist) {
-            closestDist = dBody;
-            hitTarget = target;
-            isHeadshot = false;
-          }
-        }
+        const rayDir = assistedShot?.dir ?? { x: rx / rLen, y: ry / rLen, z: rz / rLen };
+        const { dist: closestDist, target: hitTarget, headshot: isHeadshot } = assistedShot ??
+          tracePlayerShot(safeOrigin, rayDir, wep.range, mapBoxes, players, shooter, match.mode);
 
         traceEnds.push({
           x: +(safeOrigin.x + rayDir.x * closestDist).toFixed(2),
@@ -413,6 +392,7 @@ export function createGameServer() {
 
       broadcast({
         type: 'shot',
+        aimAssist,
         id: shooter.id,
         weapon: shooter.weapon,
         origin: {
@@ -925,9 +905,8 @@ export function createGameServer() {
     const urlPath = (req.url || '/').split('?')[0];
 
     if (urlPath.startsWith('/vendor/')) {
-      const fileName = path.basename(urlPath);
-      const targetPath = path.join(THREE_BUILD_DIR, fileName);
-      if (!targetPath.startsWith(THREE_BUILD_DIR) || !fs.existsSync(targetPath)) {
+      const targetPath = vendorPaths.get(urlPath);
+      if (!targetPath || !fs.existsSync(targetPath)) {
         res.writeHead(404);
         res.end('Not found');
         return;
@@ -1090,7 +1069,9 @@ export function createGameServer() {
         player.crouch = Boolean(msg.crouch);
         player.ads = Boolean(msg.ads);
       } else if (msg.type === 'shoot') {
-        if (
+        if (msg.aimAssist === true) {
+          curRoom.handleShot(player, null, null, true);
+        } else if (
           msg.origin &&
           msg.dir &&
           Number.isFinite(msg.origin.x) &&

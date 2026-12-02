@@ -416,6 +416,58 @@ export function raycastMap(origin, dir, maxDist = Infinity, boxes = MAP_BOXES) {
   return hitBox ? { dist: closest, box: hitBox } : null;
 }
 
+function isOpponent(shooter, target, mode) {
+  return target.id !== shooter.id && !target.dead && (mode !== 'TEAM' || target.team !== shooter.team);
+}
+
+export function tracePlayerShot(origin, dir, range, boxes, players, shooter, mode) {
+  let dist = raycastMap(origin, dir, range, boxes)?.dist ?? range;
+  let target = null;
+  let headshot = false;
+
+  for (const player of players.values()) {
+    if (!isOpponent(shooter, player, mode)) continue;
+    const { x, y, z } = player;
+    const bodyHeight = player.crouch ? 0.85 : 1.36;
+    const headDist = rayBoxIntersect(origin, dir, { x, y: y + bodyHeight, z, w: 0.64, h: 0.52, d: 0.64 }, dist);
+    if (headDist !== null && headDist < dist) {
+      dist = headDist;
+      target = player;
+      headshot = true;
+    }
+    const bodyDist = rayBoxIntersect(origin, dir, { x, y, z, w: 1.05, h: bodyHeight, d: 1.05 }, dist);
+    if (bodyDist !== null && bodyDist < dist) {
+      dist = bodyDist;
+      target = player;
+      headshot = false;
+    }
+  }
+
+  return { dist, target, headshot };
+}
+
+export function findAssistedShot(origin, range, boxes, players, shooter, mode, now) {
+  let closest = null;
+  for (const player of players.values()) {
+    if (!isOpponent(shooter, player, mode) || player.invulnUntil > now) continue;
+    const bodyHeight = player.crouch ? 0.85 : 1.36;
+    const dx = player.x - origin.x;
+    const dz = player.z - origin.z;
+    for (const height of [bodyHeight + 0.26, bodyHeight / 2]) {
+      const dy = player.y + height - origin.y;
+      const length = Math.hypot(dx, dy, dz);
+      if (!length) continue;
+      const dir = { x: dx / length, y: dy / length, z: dz / length };
+      const hit = tracePlayerShot(origin, dir, closest?.dist ?? range, boxes, players, shooter, mode);
+      if (hit.target === player) {
+        closest = { ...hit, dir };
+        break;
+      }
+    }
+  }
+  return closest;
+}
+
 export function resolvePlayerPhysics(state, dt, boxes = MAP_BOXES) {
   const r = ARENA.playerRadius;
   const h = state.crouch ? ARENA.crouchHeight : ARENA.standHeight;

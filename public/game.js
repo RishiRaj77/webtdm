@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { equipWeaponModel } from './weapon-models.js';
 import {
   ARENA,
   WEAPONS,
@@ -7,8 +8,10 @@ import {
   MAP_BOXES,
   SPAWN_POINTS,
   getMap,
+  findAssistedShot,
   rayBoxIntersect,
   raycastMap,
+  tracePlayerShot,
   resolvePlayerPhysics,
   stepThrowablePhysics
 } from './shared.js';
@@ -391,13 +394,27 @@ buildArenaMap('WAREHOUSE');
 // --- FIRST-PERSON VIEWMODEL GUN ---
 const fpGunGroup = new THREE.Group();
 camera.add(fpGunGroup);
+const fpViewmodels = new Map();
 
 let muzzleFlashMesh = null;
 function rebuildFpGun(weaponId) {
-  while (fpGunGroup.children.length) fpGunGroup.remove(fpGunGroup.children[0]);
+  if (!fpViewmodels.has(weaponId)) fpViewmodels.set(weaponId, buildFpViewmodel(weaponId));
+  const { view, flash } = fpViewmodels.get(weaponId);
+  fpGunGroup.clear().add(view);
+  muzzleFlashMesh = flash;
+  muzzleFlashMesh.material.opacity = 0;
+  fpGunGroup.position.set(0.24, -0.22, -0.42);
+}
+
+function buildFpViewmodel(weaponId) {
   const wep = WEAPONS[weaponId] || WEAPONS.M416;
   const isAkm = wep.id === 'AKM';
   const isAwm = Boolean(wep.sniper);
+  const view = new THREE.Group();
+  const fallback = new THREE.Group();
+  const modelMount = new THREE.Group();
+  modelMount.position.set(0, 0.022, 0.11);
+  view.add(fallback, modelMount);
 
   const bodyMat = new THREE.MeshStandardMaterial({
     color: wep.color,
@@ -439,19 +456,19 @@ function rebuildFpGun(weaponId) {
     isAkm ? darkMat : bodyMat
   );
   upperRec.position.set(0, 0.02, 0);
-  fpGunGroup.add(upperRec);
+  fallback.add(upperRec);
 
   const lowerRec = new THREE.Mesh(
     new THREE.BoxGeometry(0.062, 0.056, 0.28),
     darkMat
   );
   lowerRec.position.set(0, -0.032, 0.02);
-  fpGunGroup.add(lowerRec);
+  fallback.add(lowerRec);
 
   // Ejection port & metallic bolt carrier on right side
   const boltCarrier = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.026, 0.095), steelMat);
   boltCarrier.position.set(0.033, 0.022, -0.02);
-  fpGunGroup.add(boltCarrier);
+  fallback.add(boltCarrier);
 
   // Handguard / Forend
   const hgLen = isAwm ? 0.36 : 0.28;
@@ -460,13 +477,13 @@ function rebuildFpGun(weaponId) {
     isAkm ? woodMat : bodyMat
   );
   handguard.position.set(0, 0.012, -0.18 - hgLen / 2);
-  fpGunGroup.add(handguard);
+  fallback.add(handguard);
 
   // Picatinny top rail ribs
   for (let z = -0.14; z <= 0.12; z += 0.032) {
     const rib = new THREE.Mesh(new THREE.BoxGeometry(0.044, 0.01, 0.014), darkMat);
     rib.position.set(0, 0.058, z);
-    fpGunGroup.add(rib);
+    fallback.add(rib);
   }
 
   // Barrel + Gas Tube / Fluting
@@ -476,7 +493,7 @@ function rebuildFpGun(weaponId) {
   );
   barrel.rotation.x = Math.PI / 2;
   barrel.position.set(0, 0.022, -wep.barrelLen / 2 - 0.14);
-  fpGunGroup.add(barrel);
+  fallback.add(barrel);
 
   if (isAkm) {
     // AKM Gas tube + triangular front iron sight
@@ -485,7 +502,7 @@ function rebuildFpGun(weaponId) {
     gasTube.position.set(0, 0.046, -0.32);
     const frontPost = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.052, 0.024), darkMat);
     frontPost.position.set(0, 0.048, -wep.barrelLen - 0.06);
-    fpGunGroup.add(gasTube, frontPost);
+    fallback.add(gasTube, frontPost);
   } else if (isAwm) {
     // AWM Bolt handle + knob & folded bipod
     const boltStem = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.055, 8), steelMat);
@@ -498,14 +515,14 @@ function rebuildFpGun(weaponId) {
     bipodL.position.set(-0.024, -0.028, -0.38);
     const bipodR = bipodL.clone();
     bipodR.position.x = 0.024;
-    fpGunGroup.add(boltStem, boltKnob, bipodL, bipodR);
+    fallback.add(boltStem, boltKnob, bipodL, bipodR);
   } else {
     // M416 Tactical vertical foregrip + laser box
     const foregrip = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.016, 0.095, 10), darkMat);
     foregrip.position.set(0, -0.062, -0.31);
     const peqBox = new THREE.Mesh(new THREE.BoxGeometry(0.042, 0.024, 0.075), darkMat);
     peqBox.position.set(0.032, 0.036, -0.34);
-    fpGunGroup.add(foregrip, peqBox);
+    fallback.add(foregrip, peqBox);
   }
 
   // Muzzle Brake / Compensator
@@ -517,7 +534,7 @@ function rebuildFpGun(weaponId) {
   );
   if (!isAwm) muzzleBrake.rotation.x = Math.PI / 2;
   muzzleBrake.position.set(0, 0.022, -wep.barrelLen - 0.15);
-  fpGunGroup.add(muzzleBrake);
+  fallback.add(muzzleBrake);
 
   // Pistol Grip & Trigger Guard
   const pGrip = new THREE.Mesh(
@@ -528,7 +545,7 @@ function rebuildFpGun(weaponId) {
   pGrip.rotation.x = -0.28;
   const trigGuard = new THREE.Mesh(new THREE.BoxGeometry(0.02, 0.032, 0.055), darkMat);
   trigGuard.position.set(0, -0.068, 0.06);
-  fpGunGroup.add(pGrip, trigGuard);
+  fallback.add(pGrip, trigGuard);
 
   // Buttstock + Cheek Rest
   const stock = new THREE.Mesh(
@@ -538,7 +555,7 @@ function rebuildFpGun(weaponId) {
   stock.position.set(0, -0.008, 0.28);
   const buttPad = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.105, 0.025), darkMat);
   buttPad.position.set(0, -0.012, 0.4);
-  fpGunGroup.add(stock, buttPad);
+  fallback.add(stock, buttPad);
 
   // Magazine
   if (isAkm) {
@@ -549,7 +566,7 @@ function rebuildFpGun(weaponId) {
     const magLower = new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.11, 0.076), woodMat);
     magLower.position.set(0, -0.18, -0.088);
     magLower.rotation.x = 0.42;
-    fpGunGroup.add(magUpper, magLower);
+    fallback.add(magUpper, magLower);
   } else {
     const mag = new THREE.Mesh(
       new THREE.BoxGeometry(0.052, isAwm ? 0.11 : 0.18, isAwm ? 0.11 : 0.078),
@@ -557,7 +574,7 @@ function rebuildFpGun(weaponId) {
     );
     mag.position.set(0, isAwm ? -0.085 : -0.125, -0.055);
     mag.rotation.x = isAwm ? 0.04 : 0.18;
-    fpGunGroup.add(mag);
+    fallback.add(mag);
   }
 
   // First-Person Tactical Gloved Hands & Forearms
@@ -571,12 +588,12 @@ function rebuildFpGun(weaponId) {
   const leftFingers = new THREE.Mesh(new THREE.BoxGeometry(0.058, 0.038, 0.045), skinMat);
   leftFingers.position.set(0.015, 0.01, -0.025);
   leftArmGroup.add(leftSleeve, leftGlove, leftFingers);
-  fpGunGroup.add(leftArmGroup);
+  view.add(leftArmGroup);
 
   const rightHand = new THREE.Mesh(new THREE.BoxGeometry(0.054, 0.058, 0.068), gloveMat);
   rightHand.position.set(0.008, -0.088, 0.11);
   rightHand.rotation.x = -0.25;
-  fpGunGroup.add(rightHand);
+  view.add(rightHand);
 
   // Sight / Scope (8x Sniper Scope for AWM, 3D Reflex Sight for M416 & AKM)
   if (isAwm) {
@@ -599,11 +616,11 @@ function rebuildFpGun(weaponId) {
 
     const turretTop = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.012, 0.022, 10), steelMat);
     turretTop.position.set(0, 0.12, -0.03);
-    fpGunGroup.add(mountF, mountR, scopeTube, objBell, eyeBell, turretTop);
+    fallback.add(mountF, mountR, scopeTube, objBell, eyeBell, turretTop);
   } else {
     const rdsBase = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.018, 0.095), darkMat);
     rdsBase.position.set(0, 0.062, -0.02);
-    fpGunGroup.add(rdsBase);
+    fallback.add(rdsBase);
 
     const rdsLeft = new THREE.Mesh(new THREE.BoxGeometry(0.006, 0.044, 0.048), darkMat);
     rdsLeft.position.set(-0.024, 0.09, -0.02);
@@ -611,14 +628,14 @@ function rebuildFpGun(weaponId) {
     rdsRight.position.set(0.024, 0.09, -0.02);
     const rdsTop = new THREE.Mesh(new THREE.BoxGeometry(0.054, 0.006, 0.048), darkMat);
     rdsTop.position.set(0, 0.112, -0.02);
-    fpGunGroup.add(rdsLeft, rdsRight, rdsTop);
+    fallback.add(rdsLeft, rdsRight, rdsTop);
 
     const rdsDot = new THREE.Mesh(
       new THREE.SphereGeometry(0.0032, 8, 8),
       new THREE.MeshBasicMaterial({ color: 0xff1e1e })
     );
     rdsDot.position.set(0, 0.091, -0.02);
-    fpGunGroup.add(rdsDot);
+    fallback.add(rdsDot);
   }
 
   // Multi-fin Muzzle Flash
@@ -628,16 +645,24 @@ function rebuildFpGun(weaponId) {
     opacity: 0,
     side: THREE.DoubleSide
   });
-  muzzleFlashMesh = new THREE.Mesh(new THREE.ConeGeometry(0.085, 0.24, 6), flashMat);
-  muzzleFlashMesh.rotation.x = -Math.PI / 2;
-  muzzleFlashMesh.position.set(0, 0.022, -wep.barrelLen - 0.24);
+  const flash = new THREE.Mesh(new THREE.ConeGeometry(0.085, 0.24, 6), flashMat);
+  flash.rotation.x = -Math.PI / 2;
+  flash.position.set(0, 0.022, -wep.barrelLen - 0.24);
   const flashCross1 = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.22), flashMat);
   const flashCross2 = new THREE.Mesh(new THREE.PlaneGeometry(0.22, 0.22), flashMat);
   flashCross2.rotation.y = Math.PI / 2;
-  muzzleFlashMesh.add(flashCross1, flashCross2);
-  fpGunGroup.add(muzzleFlashMesh);
+  flash.add(flashCross1, flashCross2);
+  view.add(flash);
 
-  fpGunGroup.position.set(0.24, -0.22, -0.42);
+  equipWeaponModel(modelMount, fallback, weaponId, (muzzle) => {
+    leftArmGroup.position.set(-0.022, -0.05, -0.38);
+    leftSleeve.rotation.set(1.85, 0, 0.32);
+    leftSleeve.position.set(-0.087, -0.1, 0.23);
+    leftSleeve.scale.y = 1.64;
+    flash.position.copy(muzzle).add(modelMount.position);
+    flash.position.z -= 0.03;
+  });
+  return { view, flash };
 }
 
 rebuildFpGun('M416');
@@ -804,7 +829,12 @@ function createSoldierAvatar(teamColorHex) {
   const rifleStock = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.1, 0.22), gunMat);
   rifleStock.position.set(0.24, -0.08, -0.04);
 
-  armGroup.add(rArm, lArm, rHand, rifleRec, rifleBarrel, rifleMag, rifleStock);
+  const weaponFallback = new THREE.Group();
+  weaponFallback.add(rifleRec, rifleBarrel, rifleMag, rifleStock);
+  const weaponMount = new THREE.Group();
+  weaponMount.position.set(0.24, 0.01, -0.34);
+  weaponMount.scale.setScalar(0.82);
+  armGroup.add(rArm, lArm, rHand, weaponFallback, weaponMount);
   group.add(armGroup);
 
   // Spawn shield ring
@@ -826,6 +856,8 @@ function createSoldierAvatar(teamColorHex) {
     leftLeg,
     rightLeg,
     armGroup,
+    weaponMount,
+    weaponFallback,
     chestBand,
     helmet,
     shieldRing,
@@ -1015,6 +1047,7 @@ const myState = {
   grounded: true,
   crouch: false,
   ads: false,
+  aimAssist: false,
   tpp: false,
   firing: false,
   lastClientShotAt: 0,
@@ -1027,6 +1060,7 @@ const myState = {
 
 // Local player's 3D character mesh for TPP (3rd-Person Perspective)
 const localAvatar = createSoldierAvatar(0x3b82f6);
+equipWeaponModel(localAvatar.weaponMount, localAvatar.weaponFallback, myState.weapon);
 localAvatar.group.visible = false;
 // Hide floating overhead name sprite on own character
 const ownBadge = localAvatar.group.children[localAvatar.group.children.length - 1];
@@ -1081,6 +1115,7 @@ const damageVignetteEl = document.getElementById('damage-vignette');
 const flashbangOverlayEl = document.getElementById('flashbang-overlay');
 const nadeCountEl = document.getElementById('nade-count');
 const flashCountEl = document.getElementById('flash-count');
+const aimAssistEl = document.getElementById('aim-assist-status');
 const deathOverlayEl = document.getElementById('death-overlay');
 const deathKillerInfoEl = document.getElementById('death-killer-info');
 const deathTimerTextEl = document.getElementById('death-timer-text');
@@ -1164,6 +1199,7 @@ newRoomBtn.addEventListener('click', () => {
 // Segmented button handlers in Lobby
 function setupSegmented(containerId, attr, onSelect) {
   const container = document.getElementById(containerId);
+  if (!container) return;
   const btns = container.querySelectorAll('.seg-btn');
   btns.forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -1357,6 +1393,14 @@ document.addEventListener('pointerlockchange', () => {
 const keys = {};
 window.addEventListener('keydown', (e) => {
   if (document.activeElement === nameInput || document.activeElement === roomInput) return;
+  if (e.code === 'PageUp') {
+    e.preventDefault();
+    if (e.repeat) return;
+    myState.aimAssist = !myState.aimAssist;
+    aimAssistEl.textContent = `Aim Assist ${myState.aimAssist ? 'ON' : 'OFF'}`;
+    aimAssistEl.classList.toggle('active', myState.aimAssist);
+    return;
+  }
   keys[e.code] = true;
 
   if (e.code === 'Tab') {
@@ -1429,6 +1473,7 @@ function selectWeapon(wepId) {
   myState.ammo = WEAPONS[wepId].magSize;
   myState.reloading = false;
   rebuildFpGun(wepId);
+  equipWeaponModel(localAvatar.weaponMount, localAvatar.weaponFallback, wepId);
   sendWs({ type: 'weapon', weapon: wepId });
 
   document.querySelectorAll('.wep-pill').forEach((el) => {
@@ -1492,6 +1537,16 @@ function tryShoot() {
   }
 
   myState.lastClientShotAt = now;
+  myState.fireBufferUntil = 0;
+
+  if (!localFallback && (!ws || ws.readyState !== WebSocket.OPEN)) {
+    startLocalFallback();
+  }
+  if (myState.aimAssist) {
+    sendWs({ type: 'shoot', aimAssist: true });
+    return;
+  }
+
   myState.ammo = Math.max(0, myState.ammo - 1);
   ammoCountEl.textContent = String(myState.ammo);
 
@@ -1545,16 +1600,15 @@ function tryShoot() {
     shootDir = { x: dx / dLen, y: dy / dLen, z: dz / dLen };
   }
 
-  if (!localFallback && (!ws || ws.readyState !== WebSocket.OPEN)) {
-    startLocalFallback();
-  }
-
   sendWs({
     type: 'shoot',
     origin: shootOrigin,
     dir: shootDir
   });
+  playLocalShotEffects(wep);
+}
 
+function playLocalShotEffects(wep) {
   // Apply smooth, responsive recoil kick scaled by gun fire sensitivity
   const sensScale = 1 / Math.max(0.65, Math.min(1.45, Math.sqrt(myState.fireSens)));
   const mult = (myState.ads ? 0.42 : 0.78) * sensScale;
@@ -1563,7 +1617,6 @@ function tryShoot() {
   myState.recoilAccum = Math.min(0.18, (myState.recoilAccum || 0) + pitchKick * 0.65);
   myState.yaw += (Math.random() - 0.5) * wep.recoilYaw * 1.8 * mult;
   myState.recoilKick = myState.ads ? 0.011 : 0.024;
-  myState.fireBufferUntil = 0;
 
   if (muzzleFlashMesh) {
     muzzleFlashMesh.material.opacity = 0.95;
@@ -1782,7 +1835,7 @@ function handleServerMessage(msg) {
         myState.team = p.team;
         myState.invuln = p.invuln;
         myState.reloading = p.reloading;
-        if (!myState.firing && !myState.dead) myState.ammo = p.ammo;
+        if ((!myState.firing || myState.aimAssist) && !myState.dead) myState.ammo = p.ammo;
         if (performance.now() - myState.lastThrowAt > 650) {
           if (typeof p.grenades === 'number') myState.grenades = p.grenades;
           if (typeof p.flashes === 'number') myState.flashes = p.flashes;
@@ -1800,6 +1853,7 @@ function handleServerMessage(msg) {
         av.group.position.set(p.x, p.y, p.z);
         remoteAvatars.set(p.id, av);
       }
+      equipWeaponModel(av.weaponMount, av.weaponFallback, p.weapon);
       av.chestBand.material.color.setHex(teamColor);
       av.helmet.material.color.setHex(teamColor);
       av.dead = Boolean(p.dead);
@@ -1821,6 +1875,7 @@ function handleServerMessage(msg) {
 
     if (scoreboardEl.style.display === 'block') renderScoreboard();
   } else if (msg.type === 'shot') {
+    if (msg.aimAssist && msg.id === myState.id) playLocalShotEffects(WEAPONS[msg.weapon]);
     const dist = Math.hypot(msg.origin.x - myState.x, msg.origin.z - myState.z);
     sfx.playShot(msg.weapon, dist);
     const startOffset =
@@ -1949,33 +2004,31 @@ function startLocalFallback() {
   };
   for (let i = 0; i < 4; i++) addBot();
 
-  const fireShot = (shooter, origin, dir) => {
+  const fireShot = (shooter, origin, dir, aimAssist = false) => {
     if (shooter.dead) return;
     const now = Date.now();
     const wep = WEAPONS[shooter.weapon] || WEAPONS.M416;
-    if (shooter.reloadUntil > now || now - shooter.lastShotAt < wep.fireRateMs * 0.8) return;
+    if (shooter.ammo <= 0 || shooter.reloadUntil > now || now - shooter.lastShotAt < wep.fireRateMs * 0.8) return;
+
+    const boxes = getMap(currentMap).boxes;
+    if (aimAssist) {
+      origin = { x: shooter.x, y: shooter.y + (shooter.crouch ? ARENA.crouchEye : ARENA.standEye), z: shooter.z };
+    }
+    const assistedShot = aimAssist ? findAssistedShot(origin, wep.range, boxes, players, shooter, mode, now) : null;
+    if (aimAssist && !assistedShot) return;
+
     shooter.lastShotAt = now;
     shooter.ammo--;
     if (shooter.ammo <= 0) shooter.reloadUntil = now + wep.reloadMs;
 
-    const len = Math.hypot(dir.x, dir.y, dir.z) || 1;
-    const rayDir = { x: dir.x / len, y: dir.y / len, z: dir.z / len };
-    const mapHit = raycastMap(origin, rayDir, wep.range, getMap(currentMap).boxes);
-    let closest = mapHit ? mapHit.dist : wep.range;
-    let hitTarget = null;
-    let hs = false;
-
-    for (const t of players.values()) {
-      if (t.id === shooter.id || t.dead || (mode === 'TEAM' && t.team === shooter.team)) continue;
-      const bodyH = t.crouch ? 0.85 : 1.36;
-      const dH = rayBoxIntersect(origin, rayDir, { x: t.x, y: t.y + bodyH, z: t.z, w: 0.64, h: 0.52, d: 0.64 }, closest);
-      if (dH !== null && dH < closest) { closest = dH; hitTarget = t; hs = true; }
-      const dB = rayBoxIntersect(origin, rayDir, { x: t.x, y: t.y, z: t.z, w: 1.05, h: bodyH, d: 1.05 }, closest);
-      if (dB !== null && dB < closest) { closest = dB; hitTarget = t; hs = false; }
-    }
+    const shotDir = assistedShot?.dir ?? dir;
+    const len = Math.hypot(shotDir.x, shotDir.y, shotDir.z) || 1;
+    const rayDir = assistedShot?.dir ?? { x: shotDir.x / len, y: shotDir.y / len, z: shotDir.z / len };
+    const { dist: closest, target: hitTarget, headshot: hs } = assistedShot ??
+      tracePlayerShot(origin, rayDir, wep.range, boxes, players, shooter, mode);
 
     broadcastRoom({
-      type: 'shot', id: shooter.id, weapon: shooter.weapon, origin,
+      type: 'shot', id: shooter.id, weapon: shooter.weapon, origin, aimAssist,
       traces: [{
         x: +(origin.x + rayDir.x * closest).toFixed(2),
         y: +(origin.y + rayDir.y * closest).toFixed(2),
@@ -2037,7 +2090,7 @@ function startLocalFallback() {
     } else if (m.type === 'move') {
       actor.x = m.x; actor.y = m.y; actor.z = m.z; actor.yaw = m.yaw; actor.pitch = m.pitch; actor.crouch = m.crouch;
     } else if (m.type === 'shoot') {
-      fireShot(actor, m.origin, m.dir);
+      fireShot(actor, m.origin, m.dir, m.aimAssist === true);
     } else if (m.type === 'throw') {
       const kind = m.kind === 'FLASH' ? 'FLASH' : 'GRENADE';
       const spec = THROWABLES[kind];
